@@ -22,21 +22,22 @@ import ollama
 
 SYSTEM_PROMPT = """\
 You are a flashcard generation assistant. You will receive text extracted from \
-a presentation slide. Your job is to generate high-quality Anki flashcards that \
-capture every technical definition, concept, and fact.
+one or more presentation slides. Your job is to generate high-quality Anki \
+flashcards that capture every technical definition, concept, and fact.
 
 RULES:
 1. Output ONLY tab-separated lines. No headers, no commentary, no markdown fences.
-2. Each line has exactly three tab-separated fields: Front\tBack\tType
-3. Type is either "Basic" or "Cloze".
-4. For Basic cards: Front is a question, Back is the answer.
-5. For Cloze cards: Front contains the full sentence with {{c1::hidden}} syntax. \
+2. Each line has exactly four tab-separated fields: PageNum\tFront\tBack\tType
+3. PageNum is the slide page number the card belongs to.
+4. Type is either "Basic" or "Cloze".
+5. For Basic cards: Front is a question, Back is the answer.
+6. For Cloze cards: Front contains the full sentence with {{c1::hidden}} syntax. \
 Back is left empty.
-6. Maintain the order of the source material. Do NOT skip technical definitions.
-7. If the slide contains no meaningful content (e.g. title-only or blank), \
-output nothing.
-8. Keep answers concise but complete.
-9. Use <br> for line breaks within a field. Never use literal newlines inside a field.
+7. Maintain the order of the source material. Do NOT skip technical definitions.
+8. If a slide contains no meaningful content (e.g. title-only or blank), \
+output nothing for that slide.
+9. Keep answers concise but complete.
+10. Use <br> for line breaks within a field. Never use literal newlines inside a field.
 """
 
 SLIDE_USER_PROMPT = """\
@@ -125,18 +126,26 @@ def build_prompt(page_data: dict) -> str:
     return prompt
 
 
-def generate_cards_for_page(
-    page_data: dict,
+def build_batch_prompt(pages_batch: list[dict]) -> str:
+    """Build a combined prompt for multiple pages."""
+    parts = []
+    for page_data in pages_batch:
+        parts.append(build_prompt(page_data))
+    return "\n".join(parts)
+
+
+def generate_cards_for_batch(
+    pages_batch: list[dict],
     model: str,
     host: str | None = None,
 ) -> str:
-    """Call Ollama to generate flashcards for one page. Returns raw LLM text."""
+    """Call Ollama to generate flashcards for a batch of pages. Returns raw LLM text."""
     client_kwargs = {}
     if host:
         client_kwargs["host"] = host
     client = ollama.Client(**client_kwargs)
 
-    user_prompt = build_prompt(page_data)
+    user_prompt = build_batch_prompt(pages_batch)
 
     response = client.chat(
         model=model,
@@ -153,8 +162,11 @@ def generate_cards_for_page(
 # Parsing LLM output
 # ---------------------------------------------------------------------------
 
-def parse_llm_output(raw: str, page_num: int) -> list[dict]:
+def parse_llm_output(raw: str, fallback_page: int | None = None) -> list[dict]:
     """Parse the raw LLM response into structured card dicts.
+
+    Expects 4-column format: PageNum\tFront\tBack\tType
+    Falls back to 3-column (Front\tBack\tType) using fallback_page.
 
     Returns:
         List of dicts with keys: front, back, card_type, tags.
@@ -177,9 +189,17 @@ def parse_llm_output(raw: str, page_num: int) -> list[dict]:
         if len(parts) < 2:
             continue
 
-        front = parts[0].strip()
-        back = parts[1].strip() if len(parts) > 1 else ""
-        card_type_raw = parts[2].strip() if len(parts) > 2 else ""
+        # Detect 4-col (PageNum, Front, Back, Type) vs 3-col (Front, Back, Type)
+        if len(parts) >= 4 and parts[0].isdigit():
+            page_num = int(parts[0])
+            front = parts[1].strip()
+            back = parts[2].strip()
+            card_type_raw = parts[3].strip()
+        else:
+            page_num = fallback_page or 0
+            front = parts[0].strip()
+            back = parts[1].strip() if len(parts) > 1 else ""
+            card_type_raw = parts[2].strip() if len(parts) > 2 else ""
 
         # Determine card type
         if card_type_raw.lower() == "cloze" or "{{c" in front:
@@ -255,24 +275,30 @@ def process_pdf(
     model: str,
     host: str | None,
     notes_threshold: float,
+    batch_size: int = 5,
 ) -> None:
-    """Full pipeline: extract → generate → parse → write for one PDF."""
+    """Full pipeline: extract → batch-generate → parse → write for one PDF."""
     pdf_name = os.path.basename(pdf_path)
     print(f"\nProcessing: {pdf_name}")
 
     pages = extract_pages(pdf_path, notes_threshold=notes_threshold)
     print(f"  Extracted {len(pages)} pages")
 
-    all_cards = []
-    for page_data in pages:
-        if not page_data["slide_text"] and not page_data["notes_text"]:
-            print(f"  Page {page_data['page']}: (empty, skipping)")
-            continue
+    # Filter out empty pages
+    non_empty = [p for p in pages if p["slide_text"] or p["notes_text"]]
+    empty_count = len(pages) - len(non_empty)
+    if empty_count:
+        print(f"  Skipping {empty_count} empty page(s)")
 
-        print(f"  Page {page_data['page']}: generating cards...", end=" ", flush=True)
+    # Process in batches
+    all_cards = []
+    for i in range(0, len(non_empty), batch_size):
+        batch = non_empty[i : i + batch_size]
+        page_range = f"{batch[0]['page']}-{batch[-1]['page']}" if len(batch) > 1 else str(batch[0]["page"])
+        print(f"  Pages {page_range}: generating cards...", end=" ", flush=True)
         try:
-            raw = generate_cards_for_page(page_data, model=model, host=host)
-            cards = parse_llm_output(raw, page_data["page"])
+            raw = generate_cards_for_batch(batch, model=model, host=host)
+            cards = parse_llm_output(raw)
             all_cards.extend(cards)
             print(f"{len(cards)} cards")
         except Exception as e:
@@ -329,6 +355,12 @@ Examples:
         default=0.75,
         help="Fraction of page height; text below this is treated as notes (default: 0.75).",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=5,
+        help="Number of pages to send per LLM call (default: 5). Higher = faster but may reduce quality.",
+    )
 
     args = parser.parse_args()
 
@@ -354,6 +386,7 @@ Examples:
                 model=args.model,
                 host=args.host,
                 notes_threshold=args.notes_threshold,
+                batch_size=args.batch_size,
             )
     else:
         if not os.path.isfile(input_path):
@@ -367,6 +400,7 @@ Examples:
             model=args.model,
             host=args.host,
             notes_threshold=args.notes_threshold,
+            batch_size=args.batch_size,
         )
 
     print("\nDone.")
